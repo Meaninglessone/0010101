@@ -20,6 +20,12 @@ MAX_ROWS = 800
 TEST_SIZE = 0.2       # 约 20% 文件 → test；Val 波动大时可试 VAL_SIZE=0.15、TEST_SIZE=0.15
 VAL_SIZE = 0.1        # 约 10% 文件 → val；Val(file) 天生方差大，可略增以稳选模
 SEED = 42
+# 是否允许从 runs/last.pt 自动续训（建议仅在确认配置未变时开启）
+AUTO_RESUME = False
+# 续训时是否严格校验关键配置（窗口参数/类别/分割比例等）
+STRICT_RESUME_CHECK = True
+# 复现性优先：开启 cudnn deterministic（速度略慢但结果更稳定）
+DETERMINISTIC_TRAINING = True
 # 早停/学习率调度用窗口级 Val（样本量=窗口数，远大于文件数，更稳）；False 则用文件级 Val
 USE_VAL_WINDOW_ACC_FOR_SCHEDULER = True
 
@@ -70,6 +76,8 @@ MINORITY_CLASS_WEIGHT = 1.0
 
 # 是否根据训练集每类“文件数”自动计算 loss 权重（逆频率，sqrt 平滑）；为 True 时与上方的 HARD/MINORITY 叠加
 USE_FILE_COUNT_CLASS_WEIGHTS = False
+# 类别不平衡策略："sampler"（重采样）、"loss"（仅损失加权）、"both"（两者都用）
+IMBALANCE_STRATEGY = "sampler"
 
 def default_root_project_data():
     return Path(__file__).resolve().parents[1] / "data" / "NuclearPowerPlantAccidentData-main"

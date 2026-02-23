@@ -32,13 +32,14 @@ from config import (
     USE_FILE_COUNT_CLASS_WEIGHTS,
     VAL_SMOOTH_WINDOW, MULTI_RUN_SEEDS, SEED,
     USE_VAL_WINDOW_ACC_FOR_SCHEDULER,
+    TEST_SIZE, VAL_SIZE, DETERMINISTIC_TRAINING, IMBALANCE_STRATEGY,
 )
 
 from data import load_and_preprocess_data, zscore_train_test, get_all_labels
 from models_1d import BayesianFaultDiagnosisNet1D, elbo_loss, mc_predict
 from train import (
     save_checkpoint, load_checkpoint_if_exists,
-    file_level_acc_from_windows,
+    file_level_acc_from_windows, set_determinism,
 )
 
 
@@ -86,8 +87,7 @@ def main():
                 if p.exists():
                     p.unlink()
             print(f"\n{'='*60}\n[MultiRun] seed = {run_seed}\n{'='*60}")
-        np.random.seed(run_seed)
-        torch.manual_seed(run_seed)
+        set_determinism(run_seed, deterministic=DETERMINISTIC_TRAINING)
         run_best_acc = 0.0
 
         all_labels = get_all_labels(ROOT)
@@ -99,7 +99,7 @@ def main():
         X_train, y_train, X_val, y_val, X_test, y_test, label_mapping, class_names, meta = load_and_preprocess_data(
             ROOT, KNOWN_LABELS,
             window_size=WINDOW_SIZE, stride=STRIDE, max_rows=MAX_ROWS,
-            test_size=0.2, val_size=0.1, seed=run_seed,
+            test_size=TEST_SIZE, val_size=VAL_SIZE, seed=run_seed,
             canonical_cols=None, return_file_ids=True, return_val=True,
         )
         test_file_ids = meta["test_file_ids"]
@@ -139,10 +139,15 @@ def main():
         y_test_t = torch.tensor(y_test, dtype=torch.long)
 
         train_dataset = TensorDataset(X_train_t, y_train_t)
-        class_counts = torch.bincount(y_train_t)
-        sample_weights = (1.0 / (class_counts.float() + 1e-6))[y_train_t]
-        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
-        train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler)
+        class_counts = torch.bincount(y_train_t, minlength=len(KNOWN_LABELS))
+        use_sampler = IMBALANCE_STRATEGY in ("sampler", "both")
+        use_loss_weights = IMBALANCE_STRATEGY in ("loss", "both")
+        if use_sampler:
+            sample_weights = (1.0 / (class_counts.float() + 1e-6))[y_train_t]
+            sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+            train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler)
+        else:
+            train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
         val_loader = DataLoader(TensorDataset(X_val_t, y_val_t), batch_size=64, shuffle=False)
         test_loader = DataLoader(TensorDataset(X_test_t, y_test_t), batch_size=64, shuffle=False)
 
@@ -163,7 +168,7 @@ def main():
 
         n_classes = len(KNOWN_LABELS)
         train_fids = meta["train_file_ids"]
-        if USE_FILE_COUNT_CLASS_WEIGHTS:
+        if use_loss_weights and USE_FILE_COUNT_CLASS_WEIGHTS:
             unique_fids = np.unique(train_fids)
             file_labels = [y_train[np.where(train_fids == fid)[0][0]] for fid in unique_fids]
             file_counts = np.bincount(file_labels, minlength=n_classes).astype(np.float32) + 1e-6
@@ -172,13 +177,16 @@ def main():
             class_weights = torch.tensor(base, dtype=torch.float32, device=device)
         else:
             class_weights = torch.ones(n_classes, dtype=torch.float32, device=device)
-        hard_set = set(HARD_CLASS_IDS)
-        for i in HARD_CLASS_IDS:
-            if 0 <= i < n_classes:
-                class_weights[i] = class_weights[i].item() * CLASS_WEIGHT_HARD
-        for i in MINORITY_CLASS_IDS:
-            if 0 <= i < n_classes and i not in hard_set:
-                class_weights[i] = class_weights[i].item() * MINORITY_CLASS_WEIGHT
+        if not use_loss_weights:
+            class_weights = None
+        if class_weights is not None:
+            hard_set = set(HARD_CLASS_IDS)
+            for i in HARD_CLASS_IDS:
+                if 0 <= i < n_classes:
+                    class_weights[i] = class_weights[i].item() * CLASS_WEIGHT_HARD
+            for i in MINORITY_CLASS_IDS:
+                if 0 <= i < n_classes and i not in hard_set:
+                    class_weights[i] = class_weights[i].item() * MINORITY_CLASS_WEIGHT
         print("class_weights: hard", CLASS_WEIGHT_HARD, "at", HARD_CLASS_IDS, "| minority", MINORITY_CLASS_WEIGHT, "at", MINORITY_CLASS_IDS)
 
         start_epoch, best_known_test_acc, history, extra = load_checkpoint_if_exists(last_path, model, optimizer, device)
