@@ -19,7 +19,7 @@ from torch.utils.data import TensorDataset, DataLoader
 
 from config import (
     KNOWN_LABELS, WINDOW_SIZE, STRIDE, MAX_ROWS,
-    NUM_TEST_SAMPLES, OOD_QUANTILE, default_root_project_data, SEED,
+    NUM_TEST_SAMPLES, OOD_QUANTILE, default_root_project_data, SEED, TEST_SIZE, VAL_SIZE,
 )
 from data import load_and_preprocess_data, zscore_train_test, get_all_labels
 from models import BayesianFaultDiagnosisNet, mc_predict
@@ -47,7 +47,7 @@ def main():
     X_train, y_train, X_val, y_val, X_test, y_test, label_mapping, class_names, meta = load_and_preprocess_data(
         ROOT, KNOWN_LABELS,
         window_size=WINDOW_SIZE, stride=STRIDE, max_rows=MAX_ROWS,
-        test_size=0.2, val_size=0.1, seed=SEED,
+        test_size=TEST_SIZE, val_size=VAL_SIZE, seed=SEED,
         canonical_cols=None,
         return_file_ids=True,
         return_val=True,

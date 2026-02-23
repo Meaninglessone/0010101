@@ -13,7 +13,6 @@ except Exception:
 
 from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score
 from torch.utils.data import TensorDataset, DataLoader, WeightedRandomSampler
-from sklearn.model_selection import train_test_split
 
 from config import (
     KNOWN_LABELS, WINDOW_SIZE, STRIDE, MAX_ROWS,
@@ -29,6 +28,9 @@ from config import (
     USE_FILE_COUNT_CLASS_WEIGHTS,
     VAL_SMOOTH_WINDOW, MULTI_RUN_SEEDS, SEED,
     USE_VAL_WINDOW_ACC_FOR_SCHEDULER,
+    TEST_SIZE, VAL_SIZE,
+    AUTO_RESUME, STRICT_RESUME_CHECK, DETERMINISTIC_TRAINING,
+    IMBALANCE_STRATEGY,
 )
 
 from data import load_and_preprocess_data, zscore_train_test, get_all_labels
@@ -95,6 +97,41 @@ def load_checkpoint_if_exists(path, model, optimizer, device):
     return start_epoch, best_acc, history, extra
 
 
+
+
+def set_determinism(seed: int, deterministic: bool = True):
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if deterministic:
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
+def build_run_signature(root, run_seed):
+    return {
+        "root": str(root),
+        "known_labels": list(KNOWN_LABELS),
+        "window_size": int(WINDOW_SIZE),
+        "stride": int(STRIDE),
+        "max_rows": int(MAX_ROWS),
+        "test_size": float(TEST_SIZE),
+        "val_size": float(VAL_SIZE),
+        "seed": int(run_seed),
+        "model": "BayesianFaultDiagnosisNet",
+    }
+
+
+def _signatures_match(curr, old):
+    if not old:
+        return False, ["missing:signature"]
+    diffs = []
+    for k, v in curr.items():
+        if old.get(k) != v:
+            diffs.append(f"{k}: {old.get(k)} != {v}")
+    return len(diffs) == 0, diffs
+
 def file_level_acc_from_windows(prob_list, labels_test, file_id_list):
     """
     文件级：同一文件的窗口概率取平均，再 argmax
@@ -104,6 +141,8 @@ def file_level_acc_from_windows(prob_list, labels_test, file_id_list):
     fids_np = np.asarray(file_id_list, dtype=np.int64)        # (Nwin,)
 
     unique_fids = np.unique(fids_np)
+    if unique_fids.size == 0:
+        return 0.0, np.zeros((0, 0), dtype=np.int64)
     file_true, file_pred = [], []
 
     for fid in unique_fids:
@@ -147,8 +186,7 @@ def main():
             if best_path.exists():
                 best_path.unlink()
             print(f"\n{'='*60}\n[MultiRun] seed = {run_seed}\n{'='*60}")
-        np.random.seed(run_seed)
-        torch.manual_seed(run_seed)
+        set_determinism(run_seed, deterministic=DETERMINISTIC_TRAINING)
         run_best_acc = 0.0
 
         # Known / Unknown
@@ -162,7 +200,7 @@ def main():
         X_train, y_train, X_val, y_val, X_test, y_test, label_mapping, class_names, meta = load_and_preprocess_data(
             ROOT, KNOWN_LABELS,
             window_size=WINDOW_SIZE, stride=STRIDE, max_rows=MAX_ROWS,
-            test_size=0.2, val_size=0.1, seed=run_seed,
+            test_size=TEST_SIZE, val_size=VAL_SIZE, seed=run_seed,
             canonical_cols=None,
             return_file_ids=True,
             return_val=True,
@@ -201,13 +239,19 @@ def main():
         X_val_t,   y_val_t   = to_torch_X(X_val),   torch.tensor(y_val,   dtype=torch.long)
         X_test_t,  y_test_t  = to_torch_X(X_test),  torch.tensor(y_test,  dtype=torch.long)
 
-        # DataLoaders（类平衡采样）
+        # DataLoaders（类别不平衡策略可配置）
         train_dataset = TensorDataset(X_train_t, y_train_t)
-        class_counts = torch.bincount(y_train_t)
-        sample_weights = (1.0 / (class_counts.float() + 1e-6))[y_train_t]
-        sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+        class_counts = torch.bincount(y_train_t, minlength=len(KNOWN_LABELS))
+        use_sampler = IMBALANCE_STRATEGY in ("sampler", "both")
+        use_loss_weights = IMBALANCE_STRATEGY in ("loss", "both")
 
-        train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler)
+        if use_sampler:
+            sample_weights = (1.0 / (class_counts.float() + 1e-6))[y_train_t]
+            sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
+            train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, sampler=sampler)
+        else:
+            train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True)
+
         val_loader   = DataLoader(TensorDataset(X_val_t, y_val_t), batch_size=64, shuffle=False)
         test_loader  = DataLoader(TensorDataset(X_test_t, y_test_t), batch_size=64, shuffle=False)
 
@@ -233,7 +277,7 @@ def main():
         # 易混类（LOCA/LOCAC）与少文件类（如 SLBOC）loss 权重；可选：按训练集文件数逆频率
         train_fids = meta["train_file_ids"]
         n_classes = len(KNOWN_LABELS)
-        if USE_FILE_COUNT_CLASS_WEIGHTS:
+        if use_loss_weights and USE_FILE_COUNT_CLASS_WEIGHTS:
             # 按文件统计每类数量，逆频率（sqrt 平滑）再归一化到均值 1
             unique_fids = np.unique(train_fids)
             file_labels = [y_train[np.where(train_fids == fid)[0][0]] for fid in unique_fids]
@@ -243,19 +287,31 @@ def main():
             class_weights = torch.tensor(base, dtype=torch.float32, device=device)
         else:
             class_weights = torch.ones(n_classes, dtype=torch.float32, device=device)
-        hard_set = set(HARD_CLASS_IDS)
-        for i in HARD_CLASS_IDS:
-            if 0 <= i < n_classes:
-                class_weights[i] = class_weights[i].item() * CLASS_WEIGHT_HARD
-        for i in MINORITY_CLASS_IDS:
-            if 0 <= i < n_classes and i not in hard_set:
-                class_weights[i] = class_weights[i].item() * MINORITY_CLASS_WEIGHT
-        print("class_weights: hard", CLASS_WEIGHT_HARD, "at", HARD_CLASS_IDS, "| minority", MINORITY_CLASS_WEIGHT, "at", MINORITY_CLASS_IDS, "| file_count_weights=", USE_FILE_COUNT_CLASS_WEIGHTS)
+        if not use_loss_weights:
+            class_weights = None
+        if class_weights is not None:
+            hard_set = set(HARD_CLASS_IDS)
+            for i in HARD_CLASS_IDS:
+                if 0 <= i < n_classes:
+                    class_weights[i] = class_weights[i].item() * CLASS_WEIGHT_HARD
+            for i in MINORITY_CLASS_IDS:
+                if 0 <= i < n_classes and i not in hard_set:
+                    class_weights[i] = class_weights[i].item() * MINORITY_CLASS_WEIGHT
+        print("imbalance_strategy=", IMBALANCE_STRATEGY, "| file_count_weights=", USE_FILE_COUNT_CLASS_WEIGHTS)
 
-        # ========= 断点续训：自动加载 last.pt =========
-        start_epoch, best_known_test_acc, history, extra = load_checkpoint_if_exists(
-            last_path, model, optimizer, device
-        )
+        # ========= 断点续训：按配置决定是否启用，并校验签名 =========
+        run_signature = build_run_signature(ROOT, run_seed)
+        if AUTO_RESUME:
+            start_epoch, best_known_test_acc, history, extra = load_checkpoint_if_exists(
+                last_path, model, optimizer, device
+            )
+            old_sig = extra.get("run_signature", {})
+            same, diffs = _signatures_match(run_signature, old_sig)
+            if start_epoch > 0 and STRICT_RESUME_CHECK and (not same):
+                raise RuntimeError("[ResumeCheck] last.pt 与当前配置不一致，拒绝续训: " + " | ".join(diffs))
+        else:
+            start_epoch, best_known_test_acc, history, extra = 0, -1.0, {"train_accs": [], "test_accs": [], "val_file_accs": []}, {}
+            print("[Resume] AUTO_RESUME=False，忽略已有 last.pt，从头训练")
         train_accs = history.get("train_accs", [])
         test_accs = history.get("test_accs", [])
         val_file_accs = history.get("val_file_accs", [])
@@ -346,7 +402,7 @@ def main():
                     save_checkpoint(
                         best_path, epoch, model, optimizer, best_known_test_acc,
                         history={"train_accs": train_accs, "test_accs": test_accs, "val_file_accs": val_file_accs},
-                        extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc}
+                        extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc, "run_signature": run_signature}
                     )
                     print(f"  [Saved] best.pt (Val_metric={best_val_file_acc * 100:.2f}%)")
                 else:
@@ -375,7 +431,7 @@ def main():
                     save_checkpoint(
                         last_path, epoch, model, optimizer, best_known_test_acc,
                         history={"train_accs": train_accs, "test_accs": test_accs, "val_file_accs": val_file_accs},
-                        extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc}
+                        extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc, "run_signature": run_signature}
                     )
                     print(f"[Saved] last.pt at epoch {epoch+1} -> {last_path}")
 
@@ -384,7 +440,7 @@ def main():
             save_checkpoint(
                 last_path, epoch, model, optimizer, best_known_test_acc,
                 history={"train_accs": train_accs, "test_accs": test_accs, "val_file_accs": locals().get("val_file_accs", [])},
-                extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": locals().get("best_val_file_acc", -1.0)}
+                extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": locals().get("best_val_file_acc", -1.0), "run_signature": run_signature}
             )
             print(f"[Saved] last.pt -> {last_path}")
             return
@@ -394,7 +450,7 @@ def main():
             save_checkpoint(
                 last_path, safe_epoch, model, optimizer, best_known_test_acc,
                 history={"train_accs": train_accs, "test_accs": test_accs, "val_file_accs": locals().get("val_file_accs", [])},
-                extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": locals().get("best_val_file_acc", -1.0)}
+                extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": locals().get("best_val_file_acc", -1.0), "run_signature": run_signature}
             )
             print(f"[Saved] last.pt -> {last_path}")
             raise
@@ -403,7 +459,7 @@ def main():
         save_checkpoint(
             last_path, EPOCHS - 1, model, optimizer, best_known_test_acc,
             history={"train_accs": train_accs, "test_accs": test_accs, "val_file_accs": val_file_accs},
-            extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc}
+            extra={"z_mean": z_mean, "z_std": z_std, "best_val_file_acc": best_val_file_acc, "run_signature": run_signature}
         )
         print(f"[Saved] last.pt at end -> {last_path}")
 
